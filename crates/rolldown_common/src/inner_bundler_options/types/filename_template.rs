@@ -30,7 +30,7 @@ pub fn is_path_fragment(name: &str) -> bool {
   )
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FilenameTemplate {
   template: String,
   pattern_name: &'static str,

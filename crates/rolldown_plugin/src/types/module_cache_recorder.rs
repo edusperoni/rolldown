@@ -32,6 +32,12 @@ pub struct ModuleCacheRecorder {
   effects: Mutex<RecordedEffects>,
   #[debug(skip)]
   dependency_observer: Option<Arc<dyn TransformDependencyObserver>>,
+  /// Set for a recorder of `ModuleEffects`. It is never cacheable, and it keeps only what a partial
+  /// scan does again.
+  for_partial_scan: bool,
+  /// Whether the module task ended. A plugin can keep the context of a hook call and use it for
+  /// another module.
+  is_task_done: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -44,7 +50,7 @@ pub struct RecordedEffects {
   pub js_meta: JsModuleMeta,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum RecordedAction {
   /// `this.addWatchFile` on a plain context: the file is only watched.
   WatchFile(ArcStr),
@@ -90,7 +96,26 @@ impl ModuleCacheRecorder {
       not_cacheable_reason: Mutex::new(None),
       effects: Mutex::new(RecordedEffects::default()),
       dependency_observer,
+      for_partial_scan: false,
+      is_task_done: AtomicBool::new(false),
     }
+  }
+
+  /// A recorder for `ModuleEffects`.
+  pub fn for_partial_scan(module_id: ArcStr) -> Self {
+    Self {
+      not_cacheable: AtomicBool::new(true),
+      for_partial_scan: true,
+      ..Self::new(module_id, None)
+    }
+  }
+
+  pub fn mark_task_done(&self) {
+    self.is_task_done.store(true, Ordering::Relaxed);
+  }
+
+  pub fn is_task_done(&self) -> bool {
+    self.is_task_done.load(Ordering::Relaxed)
   }
 
   pub fn module_id(&self) -> &ArcStr {
@@ -115,7 +140,20 @@ impl ModuleCacheRecorder {
   }
 
   pub fn record(&self, action: RecordedAction) {
-    if !self.is_cacheable() {
+    let is_recorded = if self.for_partial_scan {
+      matches!(
+        action,
+        RecordedAction::EmitFile { .. }
+          | RecordedAction::EmitPrebuiltChunk(_)
+          | RecordedAction::AssociateModuleWithFileRef { .. }
+          | RecordedAction::RustModuleMeta { .. }
+          | RecordedAction::Log { .. }
+          | RecordedAction::JsLog { .. }
+      )
+    } else {
+      self.is_cacheable()
+    };
+    if !is_recorded {
       return;
     }
     if let (RecordedAction::TransformDependency(path), Some(observer)) =
@@ -144,6 +182,10 @@ impl ModuleCacheRecorder {
   /// ended, to tell the actions of `load` and `transform` from the actions of the resolve hooks.
   pub fn action_count(&self) -> usize {
     self.effects.lock().map_or(0, |effects| effects.actions.len())
+  }
+
+  pub(crate) fn actions(&self) -> Vec<RecordedAction> {
+    self.effects.lock().map(|effects| effects.actions.clone()).unwrap_or_default()
   }
 
   pub fn take_effects(&self) -> RecordedEffects {

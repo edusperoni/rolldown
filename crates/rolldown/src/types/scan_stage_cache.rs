@@ -205,7 +205,7 @@ impl ScanStageCache {
   ///
   /// # Panic
   /// - if the snapshot is unset
-  fn reached_from_entries(
+  pub fn reached_from_entries(
     &self,
     importers: &IndexVec<ModuleIdx, Vec<ImporterRecord>>,
   ) -> IndexBitSet<ModuleIdx> {

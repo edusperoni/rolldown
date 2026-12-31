@@ -16,7 +16,8 @@ use crate::{
   plugin_driver::{ContextLoadCompletionManager, hook_orders::PluginHookOrders},
   type_aliases::{IndexPluginContext, IndexPluginable},
   types::{
-    build_timings::BuildTimings, module_meta_store::SharedModuleMetaStore, watch_files::WatchFiles,
+    build_timings::BuildTimings, module_effects::SharedModuleEffects,
+    module_meta_store::SharedModuleMetaStore, watch_files::WatchFiles,
   },
 };
 
@@ -25,11 +26,13 @@ pub struct PluginDriverFactory {
   resolver: Arc<Resolver>,
   /// Whether the watch files of each build keep stamps. See `WatchFiles::with_stamps`.
   pub stamp_watch_files: bool,
+  /// Set when the bundler makes partial scans for `watch()`.
+  pub module_effects: Option<SharedModuleEffects>,
 }
 
 impl PluginDriverFactory {
   pub fn new(plugins: Vec<SharedPluginable>, resolver: &Arc<Resolver>) -> Self {
-    Self { plugins, resolver: Arc::clone(resolver), stamp_watch_files: false }
+    Self { plugins, resolver: Arc::clone(resolver), stamp_watch_files: false, module_effects: None }
   }
 
   pub fn clear_plugins(&mut self) {
@@ -104,6 +107,7 @@ impl PluginDriverFactory {
           manual_resolve_span: manual_resolve_span.clone(),
           log_hook_tasks: Arc::clone(&log_hook_tasks),
           cache_recorder: None,
+          module_effects: self.module_effects.clone(),
           module_meta: Arc::clone(&module_meta),
           module_meta_build,
         })));
@@ -128,6 +132,7 @@ impl PluginDriverFactory {
         // presence is what says a report is coming and the clocks are worth keeping.
         build_timings: Arc::new(BuildTimings::new(options.plugin_timings.is_some())),
         log_hook_tasks,
+        module_effects: self.module_effects.clone(),
         module_meta,
         module_meta_build,
       }

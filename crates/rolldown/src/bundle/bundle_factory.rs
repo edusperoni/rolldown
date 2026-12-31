@@ -159,11 +159,25 @@ impl BundleFactory {
       // keep observing the current build.
       self.module_infos_for_incremental_build.clear();
       self.module_side_effects_overrides_for_incremental_build.clear();
+      if let Some(module_effects) = &self.plugin_driver_factory.module_effects {
+        module_effects.clear();
+      }
       // Also reset transform dependencies for full builds
       self.transform_dependencies_for_incremental_build = Arc::default();
     }
 
-    Ok(self.build_bundle(self.fs.clone(), Arc::clone(&self.resolver), cache))
+    let last_bundle_handle = self.last_bundle_handle.clone();
+    let bundle = self.build_bundle(self.fs.clone(), Arc::clone(&self.resolver), cache);
+    if !bundle_mode.is_full_build()
+      && self.plugin_driver_factory.module_effects.is_some()
+      && let Some(last_bundle_handle) = last_bundle_handle
+    {
+      // The hooks of the modules that are not scanned do not add their files again.
+      for file in last_bundle_handle.watch_files().files() {
+        bundle.plugin_driver.watch_files.insert(file);
+      }
+    }
+    Ok(bundle)
   }
 
   /// Create a bundle with a custom filesystem and resolver.

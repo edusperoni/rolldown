@@ -233,7 +233,19 @@ impl<Fs: FileSystem + Clone + 'static> ScanStage<Fs> {
 
     self.plugin_driver.build_start(&self.options).await?;
 
+    if let ScanMode::Partial(changed) = &fetch_mode {
+      let changed = module_loader.module_indices(changed);
+      self.plugin_driver.replay_module_effects(&changed).await?;
+    }
+
+    let module_effects = self.plugin_driver.module_effects.as_ref();
+    if let Some(module_effects) = module_effects {
+      module_effects.set_scanning_modules(true);
+    }
     let fetch_result = module_loader.fetch_modules(fetch_mode).await;
+    if let Some(module_effects) = module_effects {
+      module_effects.set_scanning_modules(false);
+    }
     // The results saved by modules that finished are valid also when the scan failed.
     if let Some(cache_session) = &cache_session {
       cache_session.finish(&self.fs).await;

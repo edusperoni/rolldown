@@ -109,6 +109,8 @@ export class PluginContextData {
   moduleSideEffectsOption: ModuleSideEffectsOptionFn | undefined = undefined;
   /** `experimental.cache` is set. */
   persistentCache = false;
+  /** `experimental.incrementalBuild` is set. */
+  incrementalBuild = false;
   /** The `PERSISTENT_CACHE_UNSAVABLE_META` warnings already printed, by plugin and hook. */
   private warnedCacheLogs: Set<string> = new Set();
 
@@ -268,12 +270,18 @@ export class PluginContextData {
     this.onLog(LOG_LEVEL_WARN, pluginName === undefined ? log : { ...log, plugin: pluginName });
   }
 
+  /** Whether Rust keeps what a hook call did, to do it again without a call of the hook. */
+  get recordsHookCalls(): boolean {
+    return this.persistentCache || this.incrementalBuild;
+  }
+
   /**
    * The persistent cache saves no result for the module task of the hook call that `context`
-   * belongs to. Rust ignores the call when the cache does not record that hook call.
+   * belongs to. Rust ignores the call when the cache does not record that hook call. With
+   * `experimental.incrementalBuild`, the next build of `watch()` scans every module.
    */
   markNotCacheable(context: BindingPluginContext, reason: () => string): void {
-    if (this.persistentCache) {
+    if (this.recordsHookCalls) {
       context.markNotCacheable(reason());
     }
   }

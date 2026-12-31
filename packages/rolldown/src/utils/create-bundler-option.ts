@@ -114,6 +114,7 @@ export async function createBundlerOptions(
   );
   pluginContextData.importAttributes = inputOptions.experimental?.importAttributes ?? false;
   pluginContextData.persistentCache = !!inputOptions.experimental?.cache;
+  pluginContextData.incrementalBuild = inputOptions.experimental?.incrementalBuild ?? false;
 
   // Convert `InputOptions` to `BindingInputOptions`
   const bindingInputOptions = bindingifyInputOptions(

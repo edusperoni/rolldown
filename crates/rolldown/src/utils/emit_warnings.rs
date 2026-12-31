@@ -100,12 +100,22 @@ pub async fn emit_warnings(
   warnings: &[BuildDiagnostic],
   options: &NormalizedBundlerOptions,
 ) -> anyhow::Result<()> {
-  if warnings.is_empty() || options.log_level == Some(LogLevel::Silent) {
-    return Ok(());
+  if let Some(on_log) = options.on_log.as_ref() {
+    for log in warnings_to_logs(warnings, options) {
+      on_log.call(LogLevel::Warn, log).await?;
+    }
   }
-  let Some(on_log) = options.on_log.as_ref() else {
-    return Ok(());
-  };
+  Ok(())
+}
+
+/// The logs that `emit_warnings` sends to `on_log`.
+pub fn warnings_to_logs(
+  warnings: &[BuildDiagnostic],
+  options: &NormalizedBundlerOptions,
+) -> Vec<Log> {
+  if options.log_level == Some(LogLevel::Silent) || options.on_log.is_none() {
+    return vec![];
+  }
 
   let warnings: Vec<&BuildDiagnostic> = warnings
     .iter()
@@ -114,7 +124,7 @@ pub async fn emit_warnings(
     })
     .collect();
   if warnings.is_empty() {
-    return Ok(());
+    return vec![];
   }
 
   let diagnostic_options = DiagnosticOptions { cwd: options.cwd.clone() };
@@ -122,8 +132,9 @@ pub async fn emit_warnings(
     warnings.iter().map(|warning| warning.to_diagnostic_with(&diagnostic_options)).collect();
   let rendered = Diagnostic::render_batch(&diagnostics, rolldown_error::stderr_supports_color());
 
-  for (warning, rendered) in warnings.into_iter().zip(rendered) {
-    on_log.call(LogLevel::Warn, Log::from_rendered(warning, rendered)).await?;
-  }
-  Ok(())
+  warnings
+    .into_iter()
+    .zip(rendered)
+    .map(|(warning, rendered)| Log::from_rendered(warning, rendered))
+    .collect()
 }

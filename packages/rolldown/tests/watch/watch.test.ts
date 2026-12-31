@@ -1,12 +1,19 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { ModuleInfo, OutputOptions, RolldownWatcher, WatchOptions } from 'rolldown';
+import type {
+  ModuleInfo,
+  OutputBundle,
+  OutputOptions,
+  Plugin,
+  RolldownWatcher,
+  WatchOptions,
+} from 'rolldown';
 import { rolldown, watch as _watch } from 'rolldown';
 import { viteTransformPlugin } from 'rolldown/experimental';
 import { esmExternalRequirePlugin } from 'rolldown/plugins';
 import { sleep } from 'rolldown-tests/utils';
-import { test, vi } from 'vitest';
+import { describe, test, vi } from 'vitest';
 
 const TEST_RETRY = 3;
 const TEST_TIMEOUT = 60_000;
@@ -3127,3 +3134,503 @@ test.concurrent(
     expect(events).toEqual(['START', 'BUNDLE_START', 'BUNDLE_END', 'END']);
   },
 );
+
+// Each rebuild has to give the same output as a build from scratch, whichever modules it scans.
+describe('partial scans of incremental builds', () => {
+  const EMIT = /^\/\/ emit (\S+) (.*)$/gm;
+
+  // `// emit <name> <source>` in a module emits an asset, `// emit file:<name> <source>` one with a
+  // fixed file name.
+  function emitPlugin(): Plugin {
+    return {
+      name: 'emit',
+      transform(code) {
+        const refs = [...code.matchAll(EMIT)].map(([, name, source]) =>
+          this.emitFile(
+            name.startsWith('file:')
+              ? { type: 'asset', fileName: name.slice('file:'.length), source }
+              : { type: 'asset', name, source },
+          ),
+        );
+        const urls = refs.map((ref) => `console.log(import.meta.ROLLDOWN_FILE_URL_${ref});`);
+        return `${code}\n${urls.join('\n')}`;
+      },
+    };
+  }
+
+  async function startWatch(
+    label: string,
+    files: Record<string, string>,
+    onTestFinished: (fn: () => Promise<void>) => void,
+    plugins: () => Plugin[] = () => [emitPlugin()],
+  ) {
+    const { dir: cwd } = createTestWithMultiFiles(`partial-scan-${label}`, 0, files);
+    let scanned: string[] = [];
+    let output: Record<string, string> = {};
+    const contents = (bundle: OutputBundle) =>
+      Object.fromEntries(
+        Object.values(bundle).map((file) => [
+          file.fileName,
+          file.type === 'chunk' ? file.code : Buffer.from(file.source).toString(),
+        ]),
+      );
+    const options = () => ({
+      cwd,
+      input: 'main.js',
+      output: { assetFileNames: 'assets/[name][extname]' },
+      experimental: { resolveNewUrlToAsset: true },
+    });
+    const watcher = watch({
+      ...options(),
+      experimental: { ...options().experimental, incrementalBuild: true },
+      plugins: [
+        {
+          name: 'observe',
+          buildStart() {
+            scanned = [];
+          },
+          transform(_code, id) {
+            if (!id.startsWith('\0')) scanned.push(path.relative(cwd, id));
+          },
+          generateBundle(_options, bundle) {
+            output = contents(bundle);
+          },
+        },
+        ...plugins(),
+      ],
+    });
+    onTestFinished(async () => {
+      await watcher.close();
+      if (!process.env.CI) {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    });
+
+    const nextBuild = () =>
+      new Promise<void>((resolve, reject) => {
+        const onEvent = async (event: any) => {
+          if (event.code !== 'BUNDLE_END' && event.code !== 'ERROR') return;
+          watcher.off('event', onEvent);
+          await event.result.close();
+          if (event.code === 'ERROR') reject(event.error);
+          else resolve();
+        };
+        watcher.on('event', onEvent);
+      });
+    await nextBuild();
+
+    return {
+      cwd,
+      output: () => output,
+      /** Edits the files and returns the scanned modules, and the output of a build from scratch. */
+      async edit(edits: Record<string, string>, compare = true) {
+        const build = nextBuild();
+        await sleep(1000);
+        for (const [file, content] of Object.entries(edits)) {
+          fs.writeFileSync(path.join(cwd, file), content);
+        }
+        await build;
+        const result = scanned.sort();
+        if (!compare) return { scanned: result, output, expected: output };
+        const fresh = await rolldown({ ...options(), plugins: plugins() });
+        const { output: freshOutput } = await fresh.generate(options().output);
+        await fresh.close();
+        const expected = contents(
+          Object.fromEntries(freshOutput.map((file) => [file.fileName, file])),
+        );
+        return { scanned: result, output, expected };
+      },
+    };
+  }
+
+  test.concurrent(
+    'emits the files of the modules that are not scanned',
+    { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+    async ({ expect, onTestFinished }) => {
+      const session = await startWatch(
+        'kept-files',
+        {
+          'main.js': `import './a.js';\nimport './b.js';`,
+          'a.js': `// emit x.txt a\nconsole.log('a');`,
+          'b.js': `// emit x.txt b\n// emit file:fixed.txt b\nconsole.log('b');`,
+        },
+        onTestFinished,
+      );
+      expect(Object.values(session.output())).toContain('a');
+
+      for (const content of ['a1', 'a2']) {
+        const { scanned, output } = await session.edit({
+          'a.js': `// emit x.txt ${content}\nconsole.log('a');`,
+        });
+        expect(scanned).toEqual(['a.js']);
+        expect(Object.values(output).sort()).toEqual([output['main.js'], content, 'b', 'b'].sort());
+        expect(output['fixed.txt']).toBe('b');
+        expect(output['main.js']).toContain('assets/x.txt');
+        expect(output['main.js']).toContain('assets/x2.txt');
+      }
+
+      // The builds before this one did not scan `b.js`, which has to stay watched.
+      const { scanned, output } = await session.edit({ 'b.js': `// emit x.txt b1` });
+      expect(scanned).toEqual(['b.js']);
+      expect(Object.values(output).sort()).toEqual([output['main.js'], 'a2', 'b1'].sort());
+    },
+  );
+
+  test.concurrent(
+    'drops the files of a module that stops emitting them',
+    { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+    async ({ expect, onTestFinished }) => {
+      const session = await startWatch(
+        'stopped-files',
+        {
+          'main.js': `import './a.js';\nimport './b.js';`,
+          'a.js': `// emit a.txt a\n// emit file:fixed.txt a\nconsole.log('a');`,
+          'b.js': `// emit b.txt b\nconsole.log('b');`,
+        },
+        onTestFinished,
+      );
+      expect(Object.keys(session.output())).toContain('assets/a.txt');
+
+      const { scanned, output, expected } = await session.edit({ 'a.js': `console.log('a');` });
+      expect(scanned).toEqual(['a.js']);
+      expect(output).toEqual(expected);
+      expect(Object.keys(output).sort()).toEqual(['assets/b.txt', 'main.js']);
+    },
+  );
+
+  test.concurrent(
+    'follows the files of a module that leaves the graph and comes back',
+    { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+    async ({ expect, onTestFinished }) => {
+      const withA = `import './a.js';\nimport './b.js';`;
+      const session = await startWatch(
+        'left-files',
+        {
+          'main.js': withA,
+          'a.js': `import './deep.js';\n// emit same.txt same\nconsole.log('a');`,
+          'deep.js': `// emit deep.txt deep\n// emit file:fixed.txt fixed\nconsole.log('deep');`,
+          'b.js': `// emit same.txt same\nconsole.log('b');`,
+        },
+        onTestFinished,
+      );
+
+      const left = await session.edit({ 'main.js': `import './b.js';` });
+      expect(left.scanned).toEqual(['main.js']);
+      expect(left.output).toEqual(left.expected);
+      expect(Object.keys(left.output).sort()).toEqual(['assets/same.txt', 'main.js']);
+
+      const back = await session.edit({ 'main.js': withA });
+      expect(back.scanned).toEqual(['main.js']);
+      expect(back.output).toEqual(back.expected);
+      expect(Object.keys(back.output).sort()).toEqual([
+        'assets/deep.txt',
+        'assets/same.txt',
+        'fixed.txt',
+        'main.js',
+      ]);
+    },
+  );
+
+  test.concurrent(
+    'emits the file of a `new URL()` target again',
+    { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+    async ({ expect, onTestFinished }) => {
+      const session = await startWatch(
+        'new-url',
+        {
+          'main.js': `import './a.js';\nconsole.log('main');`,
+          'a.js': `console.log(new URL('./data.txt', import.meta.url).href);`,
+          'data.txt': 'data',
+        },
+        onTestFinished,
+      );
+
+      const other = await session.edit({ 'main.js': `import './a.js';\nconsole.log('edited');` });
+      expect(other.scanned).toEqual(['main.js']);
+      expect(other.output).toEqual(other.expected);
+
+      const target = await session.edit({ 'data.txt': 'edited' });
+      expect(target.scanned).toEqual(['a.js']);
+      expect(target.output).toEqual(target.expected);
+    },
+  );
+
+  test.concurrent(
+    'lets a hook ask for the name of a file that another module emitted',
+    { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+    async ({ expect, onTestFinished }) => {
+      const session = await startWatch(
+        'file-name',
+        {
+          'main.js': `import './emits.js';\nimport './a.js';`,
+          'emits.js': `console.log('emits');`,
+          'a.js': `console.log('a');`,
+        },
+        onTestFinished,
+        () => {
+          let resolve: (ref: string) => void;
+          const promise = new Promise<string>((r) => (resolve = r));
+          return [
+            {
+              name: 'shared-ref',
+              buildStart() {
+                this.emitFile({ type: 'asset', name: 'start.txt', source: 'start' });
+              },
+              async transform(code, id) {
+                if (id.endsWith('emits.js')) {
+                  resolve(this.emitFile({ type: 'asset', name: 'ref.txt', source: 'ref' }));
+                } else if (id.endsWith('a.js')) {
+                  return `${code}\nconsole.log(${JSON.stringify(this.getFileName(await promise))});`;
+                }
+              },
+            },
+          ];
+        },
+      );
+
+      const { scanned, output, expected } = await session.edit({ 'a.js': `console.log('b');` });
+      expect(scanned).toEqual(['a.js']);
+      expect(output).toEqual(expected);
+      expect(Object.keys(output).sort()).toEqual(['assets/ref.txt', 'assets/start.txt', 'main.js']);
+    },
+  );
+
+  test.concurrent(
+    'scans the modules whose hooks watch the changed file',
+    { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+    async ({ expect, onTestFinished }) => {
+      const session = await startWatch(
+        'watched-file',
+        {
+          'main.js': `import './a.js';\nimport './b.js';`,
+          'a.js': `console.log('a');`,
+          'b.js': `console.log('b');`,
+          'template.html': 'one',
+        },
+        onTestFinished,
+        () => [
+          {
+            name: 'template',
+            transform(code, id) {
+              if (!id.endsWith('a.js')) return;
+              const template = path.join(path.dirname(id), 'template.html');
+              this.addWatchFile(template);
+              return `${code}\nconsole.log(${JSON.stringify(fs.readFileSync(template, 'utf-8'))});`;
+            },
+          },
+        ],
+      );
+
+      await session.edit({ 'b.js': `console.log('edited');` });
+      for (const content of ['two', 'three']) {
+        const { scanned, output, expected } = await session.edit({ 'template.html': content });
+        expect(scanned).toEqual(['a.js']);
+        expect(output).toEqual(expected);
+      }
+    },
+  );
+
+  test.concurrent(
+    'reports the warnings of the modules that are not scanned',
+    { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+    async ({ expect, onTestFinished }) => {
+      let logs: string[] = [];
+      const session = await startWatch(
+        'kept-warnings',
+        {
+          'main.js': `import './a.js';\nimport './b.js';`,
+          'a.js': `console.log('a');`,
+          'b.js': `'use client';\nconsole.log('b');`,
+        },
+        onTestFinished,
+        () => [
+          {
+            name: 'warn',
+            transform(_code, id) {
+              if (id.endsWith('b.js')) this.warn('from b');
+            },
+            onLog(_level, log) {
+              logs.push(log.code === 'PLUGIN_WARNING' ? log.message : log.code!);
+              return false;
+            },
+          },
+        ],
+      );
+      const warnings = [expect.stringContaining('from b'), 'MODULE_LEVEL_DIRECTIVE'];
+      expect(logs).toHaveLength(2);
+      expect(logs).toEqual(expect.arrayContaining(warnings));
+
+      for (const code of ['1', '2']) {
+        logs = [];
+        const { scanned } = await session.edit({ 'a.js': `console.log(${code});` }, false);
+        expect(scanned).toEqual(['a.js']);
+        expect(logs).toHaveLength(2);
+        expect(logs).toEqual(expect.arrayContaining(warnings));
+      }
+
+      // The scan fails here.
+      logs = [];
+      await expect(session.edit({ 'a.js': `console.log(` }, false)).rejects.toThrow();
+      expect(logs).toHaveLength(2);
+      expect(logs).toEqual(expect.arrayContaining(warnings));
+
+      await session.edit({ 'a.js': `console.log('fixed');` }, false);
+      logs = [];
+      const { scanned } = await session.edit({ 'main.js': `import './a.js';` }, false);
+      expect(scanned).toEqual(['main.js']);
+      expect(logs).toEqual([]);
+    },
+  );
+
+  test.concurrent(
+    'scans the virtual modules in every build',
+    { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+    async ({ expect, onTestFinished }) => {
+      const session = await startWatch(
+        'virtual',
+        {
+          'main.js': `import './a.js';\nimport 'virtual:source';`,
+          'a.js': `console.log('a');`,
+        },
+        onTestFinished,
+        () => {
+          let dir: string;
+          return [
+            {
+              name: 'virtual',
+              buildStart(options) {
+                dir = options.cwd;
+              },
+              resolveId: (id) => (id === 'virtual:source' ? `\0${id}` : null),
+              load: (id) =>
+                id === '\0virtual:source'
+                  ? `console.log(${JSON.stringify(fs.readFileSync(path.join(dir, 'a.js'), 'utf-8'))});`
+                  : null,
+            },
+          ];
+        },
+      );
+
+      const { scanned, output, expected } = await session.edit({ 'a.js': `console.log('b');` });
+      expect(scanned).toEqual(['a.js']);
+      expect(output).toEqual(expected);
+
+      const left = await session.edit({ 'main.js': `import './a.js';` });
+      expect(left.output).toEqual(left.expected);
+      const again = await session.edit({ 'a.js': `console.log('c');` });
+      expect(again.output).toEqual(again.expected);
+    },
+  );
+
+  test.concurrent(
+    'does not load the changed file of a module that left the graph',
+    { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+    async ({ expect, onTestFinished }) => {
+      const session = await startWatch(
+        'left-error',
+        {
+          'main.js': `import './a.js';\nconsole.log('main');`,
+          'a.js': `console.log('a');`,
+        },
+        onTestFinished,
+      );
+      await session.edit({ 'main.js': `console.log('main');` });
+      const { output, expected } = await session.edit({ 'a.js': `console.log(` });
+      expect(output).toEqual(expected);
+    },
+  );
+
+  // A partial scan cannot repeat or track these, so the rebuild has to scan every module.
+  test.concurrent.for<[string, () => Plugin]>([
+    [
+      'emits a chunk',
+      () => ({
+        name: 'chunk',
+        transform(_code, id) {
+          if (id.endsWith('b.js')) this.emitFile({ type: 'chunk', id: './lazy.js', name: 'lazy' });
+        },
+      }),
+    ],
+    [
+      'emits a file in `moduleParsed`',
+      () => ({
+        name: 'module-parsed',
+        moduleParsed({ id }) {
+          if (id.endsWith('b.js')) {
+            this.emitFile({ type: 'asset', name: 'parsed.txt', source: 'parsed' });
+          }
+        },
+      }),
+    ],
+    [
+      'emits a file through a context of another hook',
+      () => {
+        let emit: (source: string) => void;
+        return {
+          name: 'kept-context',
+          buildStart() {
+            emit = (source) => this.emitFile({ type: 'asset', name: 'kept.txt', source });
+          },
+          transform(_code, id) {
+            if (id.endsWith('b.js')) emit('kept');
+          },
+        };
+      },
+    ],
+    [
+      'loads another module',
+      () => ({
+        name: 'this-load',
+        async transform(code, id) {
+          if (!id.endsWith('b.js')) return;
+          const loaded = await this.load({ id: path.join(path.dirname(id), 'a.js') });
+          return `${code}\nconsole.log(${JSON.stringify(loaded.code)});`;
+        },
+      }),
+    ],
+  ])(
+    'scans every module when a hook %s',
+    { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+    async ([name, plugin], { expect, onTestFinished }) => {
+      const session = await startWatch(
+        `full-${name.replace(/\W+/g, '-')}`,
+        {
+          'main.js': `import './a.js';\nimport './b.js';`,
+          'a.js': `console.log('a');`,
+          'b.js': `console.log('b');`,
+          'lazy.js': `console.log('lazy');`,
+        },
+        onTestFinished,
+        () => [plugin()],
+      );
+
+      const { scanned, output, expected } = await session.edit({
+        'a.js': `console.log('edited');`,
+      });
+      expect(scanned).toEqual(expect.arrayContaining(['a.js', 'b.js', 'main.js']));
+      expect(output).toEqual(expected);
+    },
+  );
+
+  test.concurrent(
+    'scans every module after an error and after a new file',
+    { retry: TEST_RETRY, timeout: TEST_TIMEOUT },
+    async ({ expect, onTestFinished }) => {
+      const session = await startWatch(
+        'after-error',
+        {
+          'main.js': `import './a.js';\nimport './b.js';`,
+          'a.js': `// emit a.txt a\nconsole.log('a');`,
+          'b.js': `// emit b.txt b\nconsole.log('b');`,
+        },
+        onTestFinished,
+      );
+      await expect(session.edit({ 'a.js': `console.log(` })).rejects.toThrow();
+
+      const { scanned, output, expected } = await session.edit({ 'a.js': `console.log('fixed');` });
+      expect(scanned).toEqual(['a.js', 'b.js', 'main.js']);
+      expect(output).toEqual(expected);
+      expect(Object.keys(output).sort()).toEqual(['assets/b.txt', 'main.js']);
+    },
+  );
+});

@@ -706,6 +706,12 @@ export interface InputOptions {
     onDemandWrapping?: boolean;
     /**
      * Enable incremental build support. Required to be used with `watch` mode.
+     *
+     * A rebuild then runs the `resolveId`, `load` and `transform` hooks for the changed modules
+     * only, for the modules whose `load` or `transform` hook added the changed file with
+     * `this.addWatchFile`, and for virtual modules. A hook that depends on something else must
+     * add it too.
+     *
      * @default false
      * @since 1.0.0-beta.28
      */

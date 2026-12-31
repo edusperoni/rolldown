@@ -222,6 +222,8 @@ pub async fn resolve_dependencies<Fs: FileSystem>(
   source: ArcStr,
   warnings: &mut Vec<BuildDiagnostic>,
   cache: DependencyCache<'_>,
+  // The recorder of `ModuleEffects`, which is off with the persistent cache.
+  effects_recorder: Option<&SharedModuleCacheRecorder>,
 ) -> BuildResult<(IndexVec<ImportRecordIdx, ResolvedId>, Vec<SavedResolve>)> {
   // NOTE: this dedupes the identical (specifier, kind, attributes) resolve calls
   let dedup_map: FxHashMap<(&str, ImportKind, &ImportAttributes), ImportRecordIdx> = dependencies
@@ -247,7 +249,7 @@ pub async fn resolve_dependencies<Fs: FileSystem>(
     }
     let cache_recorder = match cache {
       DependencyCache::Record(recorder, _) => Some(*recorder),
-      _ => None,
+      _ => effects_recorder,
     };
     let resolved = resolve_id(
       options,

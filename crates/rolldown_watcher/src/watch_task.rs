@@ -10,7 +10,7 @@ use std::{
 use arcstr::ArcStr;
 use async_lock::Mutex as TokioMutex;
 use rolldown::{Bundler, BundlerBuilder, BundlerConfig};
-use rolldown_common::{BundleMode, NormalizedBundlerOptions, ScanMode, WatcherChangeKind};
+use rolldown_common::{NormalizedBundlerOptions, WatcherChangeKind};
 use rolldown_error::{BatchedBuildDiagnostic, BuildDiagnostic, BuildResult};
 use rolldown_fs::FileStat;
 use rolldown_fs_watcher::{FsWatcher, FsWatcherConfig};
@@ -36,6 +36,10 @@ pub struct WatchTask {
   /// The changed files of the last rebuild, from before it read them.
   pub(crate) built_changes: Arc<FxIndexMap<String, FileStat>>,
   closed: Arc<AtomicBool>,
+  /// Whether a rebuild can scan only the changed modules. The next build after an error scans every
+  /// module.
+  has_partial_scans: bool,
+  is_last_build_complete: bool,
 }
 
 impl WatchTask {
@@ -58,11 +62,12 @@ impl WatchTask {
       );
     }
 
-    let bundler = BundlerBuilder::default()
+    let mut bundler = BundlerBuilder::default()
       .with_options(config.options)
       .with_plugins(config.plugins)
       .build()?;
 
+    let has_partial_scans = bundler.enable_watch_partial_scans();
     let options = Arc::clone(bundler.options());
     let watcher = options.watch.watcher.clone().unwrap_or_default();
     let fs_watcher = FsWatcher::new(
@@ -88,12 +93,19 @@ impl WatchTask {
       needs_rebuild: true,
       built_changes: Arc::default(),
       closed: Arc::clone(closed),
+      has_partial_scans,
+      is_last_build_complete: false,
     })
   }
 
-  /// Run a build and return the outcome for the caller to emit events.
+  /// Run a build and return the outcome for the caller to emit events. `changes` are the files
+  /// that changed since the last build, also those of other tasks.
   #[tracing::instrument(level = "debug", skip_all)]
-  pub(crate) async fn build(&mut self, task_index: WatchTaskIdx) -> BuildResult<BuildOutcome> {
+  pub(crate) async fn build(
+    &mut self,
+    task_index: WatchTaskIdx,
+    changes: &FxIndexMap<String, WatcherChangeKind>,
+  ) -> BuildResult<BuildOutcome> {
     if !self.needs_rebuild {
       return Ok(BuildOutcome::Skipped);
     }
@@ -112,9 +124,11 @@ impl WatchTask {
       let mut bundler = self.bundler.lock().await;
 
       // Clear stale plugin driver state from previous build.
-      if let Some(last_bundle_handle) = &bundler.last_bundle_handle {
-        last_bundle_handle.clear_for_next_build();
-      }
+      let (bundle_mode, scan_mode) =
+        bundler.prepare_watch_rebuild(self.is_last_build_complete.then(|| {
+          let changes = changes.iter().map(|(path, kind)| (path.as_str(), *kind));
+          changes.filter(|(path, _)| self.is_watched_file(path))
+        }));
 
       // Always clear the resolver and tsconfig caches before each rebuild in
       // watch mode to avoid stale resolution and transform results from
@@ -126,8 +140,8 @@ impl WatchTask {
       // This ensures changes made during render hooks (e.g. renderStart modifying a file)
       // are detected by the FS watcher.
       let result = bundler
-        .with_cached_bundle_experimental(BundleMode::FullBuild, async |bundle| {
-          let scan_result = bundle.scan_modules(ScanMode::Full).await;
+        .with_cached_bundle_experimental(bundle_mode, async |bundle| {
+          let scan_result = bundle.scan_modules(scan_mode).await;
 
           // Register watch files discovered during scan BEFORE checking scan errors
           // (so files are watched even on error — enables recovery when user fixes the issue)
@@ -153,6 +167,9 @@ impl WatchTask {
       // Extract the bundle handle for event data (watch files + close support)
       let bundle_handle =
         bundler.last_bundle_handle.clone().expect("bundle handle should exist after build");
+      if self.has_partial_scans {
+        bundle_handle.keep_for_next_partial_build();
+      }
 
       // Collect watch files while we have the lock (may include render-phase files)
       let new_watch_files: Vec<ArcStr> = bundle_handle.watch_files().files();
@@ -167,6 +184,7 @@ impl WatchTask {
     let duration = start_time.elapsed().as_millis() as u32;
 
     self.needs_rebuild = false;
+    self.is_last_build_complete = result.is_ok();
 
     match result {
       Ok(None) => Ok(BuildOutcome::Closed),

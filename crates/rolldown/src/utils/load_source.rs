@@ -2,11 +2,13 @@ use std::{borrow::Cow, path::Path};
 
 use arcstr::ArcStr;
 use rolldown_common::{
-  EmittedAsset, ModuleId, ModuleIdx, ModuleType, NormalizedBundlerOptions, ResolvedId,
-  SourcemapChainElement, StrOrBytes, WatchPath, side_effects::HookSideEffects,
+  EmittedAsset, FilenameTemplate, ModuleId, ModuleIdx, ModuleType, NormalizedBundlerOptions,
+  ResolvedId, SourcemapChainElement, StrOrBytes, WatchPath, side_effects::HookSideEffects,
 };
 use rolldown_fs::FileSystem;
-use rolldown_plugin::{HookLoadArgs, PluginDriver, SharedModuleCacheRecorder};
+use rolldown_plugin::{
+  HookLoadArgs, ModuleCacheRecorder, PluginDriver, RecordedAction, SharedModuleCacheRecorder,
+};
 use rolldown_utils::url::clean_url;
 use rustc_hash::FxHashMap;
 
@@ -136,6 +138,7 @@ pub async fn emit_new_url_asset<Fs: FileSystem + 'static>(
   importer: ModuleIdx,
   resolved_id: &ResolvedId,
   fs: Fs,
+  effects_recorder: Option<&ModuleCacheRecorder>,
 ) -> anyhow::Result<Option<ArcStr>> {
   if resolved_id.external.is_external() || resolved_id.id.is_empty_module() {
     return Ok(None);
@@ -157,6 +160,13 @@ pub async fn emit_new_url_asset<Fs: FileSystem + 'static>(
   };
   let asset_filename = options.asset_filename_with_file(&file).await?;
   let sanitized_file_name = options.sanitize_file_name_with_file(&file).await?;
+  if let Some(recorder) = effects_recorder {
+    recorder.record(RecordedAction::EmitFile {
+      file: file.clone(),
+      fn_asset_filename: asset_filename.clone().map(FilenameTemplate::into_template),
+      fn_sanitized_file_name: sanitized_file_name.as_ref().map(ToString::to_string),
+    });
+  }
   let reference_id =
     plugin_driver.file_emitter.emit_file(file, asset_filename, sanitized_file_name)?;
   Ok(Some(reference_id))

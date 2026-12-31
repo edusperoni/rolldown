@@ -182,6 +182,12 @@ impl<Fs: FileSystem + Clone + 'static> ModuleTask<Fs> {
 
     let cache_recorder =
       (cache_key.is_some() && saved_result.is_none()).then(|| self.new_cache_recorder());
+    let effects_recorder =
+      self.ctx.plugin_driver.module_effects.as_ref().map(|module_effects| {
+        module_effects.start_module(self.module_idx, id.as_arc_str().clone())
+      });
+    // `ModuleEffects` is off with the persistent cache.
+    let recorder = cache_recorder.as_ref().or(effects_recorder.as_ref());
 
     let mut sourcemap_chain = vec![];
     // Do not take the value out: `resolved_id` becomes `originative_resolved_id`, and a refetch
@@ -210,7 +216,8 @@ impl<Fs: FileSystem + Clone + 'static> ModuleTask<Fs> {
           &mut hook_side_effects,
           &mut declared_module_size,
           self.magic_string_tx.clone(),
-          cache_recorder.as_ref(),
+          recorder,
+          cache_recorder.is_some(),
           preloaded,
           read_stamp,
         )
@@ -309,6 +316,7 @@ impl<Fs: FileSystem + Clone + 'static> ModuleTask<Fs> {
       module.ecma_view.source.clone(),
       warnings,
       dependency_cache,
+      effects_recorder.as_ref(),
     )
     .await?;
 
@@ -334,6 +342,7 @@ impl<Fs: FileSystem + Clone + 'static> ModuleTask<Fs> {
         self.module_idx,
         resolved_id,
         self.ctx.fs.clone(),
+        effects_recorder.as_deref(),
       )
       .await
       .map_err(|err| {
@@ -458,6 +467,10 @@ impl<Fs: FileSystem + Clone + 'static> ModuleTask<Fs> {
       .ctx
       .plugin_driver
       .mark_context_load_progress(module.id.clone(), ContextLoadProgress::Completed);
+
+    if let Some(recorder) = &effects_recorder {
+      recorder.mark_task_done();
+    }
 
     let result = ModuleLoaderMsg::NormalModuleDone(Box::new(NormalModuleTaskResult {
       module: module.into(),
@@ -668,7 +681,9 @@ impl<Fs: FileSystem + Clone + 'static> ModuleTask<Fs> {
     hook_side_effects: &mut Option<rolldown_common::side_effects::HookSideEffects>,
     declared_module_size: &mut Option<usize>,
     magic_string_tx: Option<std::sync::mpsc::Sender<SourceMapGenMsg>>,
-    cache_recorder: Option<&SharedModuleCacheRecorder>,
+    recorder: Option<&SharedModuleCacheRecorder>,
+    // Without a saved result, the persistent cache records exactly when it made a module key.
+    is_cache_recording: bool,
     preloaded: Option<Vec<u8>>,
     read_stamp: Option<FileStamp>,
   ) -> BuildResult<(StrOrBytes, ModuleType, bool)> {
@@ -683,14 +698,12 @@ impl<Fs: FileSystem + Clone + 'static> ModuleTask<Fs> {
       &self.ctx.options,
       &mut is_read_from_disk,
       self.module_idx,
-      cache_recorder,
+      recorder,
       preloaded,
     )
     .await;
     // Add watch files as early as possible, so that a rebuild can recover from build errors.
-    // Without a saved result, the task records exactly when the cache made a module key.
-    let records = cache_recorder.is_some();
-    self.watch_module_files(is_read_from_disk, records, records, read_stamp);
+    self.watch_module_files(is_read_from_disk, is_cache_recording, is_cache_recording, read_stamp);
     let (source, mut module_type) = result.map_err(|err| {
       downcast_napi_error_diagnostics(err).unwrap_or_else(|e| {
         // The builtin source phase loader rejects a strategy that cannot work in the output.
@@ -740,7 +753,7 @@ impl<Fs: FileSystem + Clone + 'static> ModuleTask<Fs> {
             declared_module_size,
             &mut module_type,
             magic_string_tx,
-            cache_recorder,
+            recorder,
           )
           .await?;
           source.into()

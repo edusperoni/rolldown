@@ -61,6 +61,7 @@ pub use crate::{
     ModuleCacheRecorder, RecordedAction, RecordedEffects, SharedModuleCacheRecorder,
     TransformDependencyObserver,
   },
+  types::module_effects::{ModuleEffects, SharedModuleEffects},
   types::module_meta_store::{ModuleMetaStore, SharedModuleMetaStore},
   types::plugin_context_resolve_options::PluginContextResolveOptions,
   types::plugin_hook_meta::{PluginHookMeta, PluginOrder},

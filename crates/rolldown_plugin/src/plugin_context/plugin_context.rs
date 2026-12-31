@@ -78,6 +78,7 @@ impl PluginContext {
         bundle_span: ctx.bundle_span.clone(),
         manual_resolve_span: ctx.manual_resolve_span.clone(),
         cache_recorder: cache_recorder.cloned().or_else(|| ctx.cache_recorder.clone()),
+        module_effects: ctx.module_effects.clone(),
         module_meta: Arc::clone(&ctx.module_meta),
         module_meta_build: ctx.module_meta_build,
       })),
@@ -95,8 +96,8 @@ impl PluginContext {
 
   /// The module task that this hook call belongs to gets no saved result.
   pub fn mark_not_cacheable(&self, reason: impl FnOnce() -> String) {
-    if let Some(recorder) = self.cache_recorder() {
-      recorder.mark_not_cacheable(reason);
+    if let PluginContext::Native(ctx) = self {
+      ctx.mark_not_cacheable(reason);
     }
   }
 

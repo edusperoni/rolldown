@@ -402,6 +402,22 @@ impl<'a, Fs: FileSystem + Clone + 'static> ModuleLoader<'a, Fs> {
     std::mem::take(&mut self.failed_scan_warnings)
   }
 
+  /// Keeps the warnings of a module for the partial scans of `watch()` that do not scan it.
+  fn record_warnings(&self, idx: ModuleIdx, warnings: &[BuildDiagnostic]) {
+    if let Some(module_effects) = &self.shared_context.plugin_driver.module_effects {
+      let logs =
+        crate::utils::emit_warnings::warnings_to_logs(warnings, &self.shared_context.options);
+      module_effects.record_warnings(idx, logs);
+    }
+  }
+
+  pub fn module_indices(&self, resolved_ids: &[ResolvedId]) -> FxHashSet<ModuleIdx> {
+    resolved_ids
+      .iter()
+      .filter_map(|resolved_id| Some(self.cache.module_id_to_idx.get(&resolved_id.id)?.idx()))
+      .collect()
+  }
+
   /// Restores the cache to its pre-scan state so the next build can stay
   /// incremental. The snapshot is never touched by a scan; everything else
   /// is re-derived from it or reset. Existing `module_id_to_idx` entries are
@@ -837,6 +853,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> ModuleLoader<'a, Fs> {
             tla_keyword_span,
           } = *task_result;
           if !warnings.is_empty() {
+            self.record_warnings(module.idx(), &warnings);
             match &mut self.scan_warnings_mode {
               crate::ScanWarningsMode::Keep => {
                 all_warnings.extend(warnings);
@@ -921,6 +938,7 @@ impl<'a, Fs: FileSystem + Clone + 'static> ModuleLoader<'a, Fs> {
               if matches!(diagnostic.severity(), rolldown_error::Severity::Error) {
                 self.errors.push(diagnostic);
               } else {
+                self.record_warnings(module_idx, std::slice::from_ref(&diagnostic));
                 all_warnings.push(diagnostic);
               }
               import_records.push(raw_rec.into_resolved(None));

@@ -12,6 +12,7 @@ use std::{
 };
 
 use anyhow::Context;
+use arcstr::ArcStr;
 use dashmap::DashMap;
 use event_listener::Event;
 use rolldown_common::{
@@ -30,8 +31,11 @@ use crate::{
   plugin_driver::hook_orders::PluginHookOrders,
   type_aliases::{IndexPluginContext, IndexPluginable},
   types::{
-    build_timings::BuildTimings, module_cache_recorder::RecordedAction,
-    module_meta_store::SharedModuleMetaStore, watch_files::WatchFiles,
+    build_timings::BuildTimings,
+    module_cache_recorder::RecordedAction,
+    module_effects::{SharedModuleEffects, is_log},
+    module_meta_store::SharedModuleMetaStore,
+    watch_files::WatchFiles,
   },
 };
 
@@ -77,6 +81,7 @@ pub struct PluginDriver {
   /// Pending `onLog` callback tasks spawned by `PluginContext::{info,warn,debug}`.
   pub(crate) log_hook_tasks: SharedLogHookTasks,
   pub(crate) cacheable_hooks: CacheableHooks,
+  pub module_effects: Option<SharedModuleEffects>,
   /// The meta of Rust plugins. `BundleFactory` owns it, so it lives across builds.
   pub(crate) module_meta: SharedModuleMetaStore,
   /// The number of this build in `module_meta`.
@@ -300,6 +305,80 @@ impl PluginDriver {
       }
     }
     Ok(())
+  }
+
+  /// Emits the files of the modules that a partial scan does not scan, except `changed`. This is
+  /// done after `buildStart` and before the scan: a hook of a changed module can ask for the name
+  /// of such a file, and the files of unchanged modules keep their names.
+  pub async fn replay_module_effects(&self, changed: &FxHashSet<ModuleIdx>) -> anyhow::Result<()> {
+    let Some(module_effects) = &self.module_effects else {
+      return Ok(());
+    };
+    module_effects.start_partial_scan();
+    module_effects.set_build_start_files(self.file_emitter.reference_ids());
+    for (idx, mut actions) in module_effects.reached_modules(changed) {
+      actions.retain(|action| {
+        !is_log(action) && !matches!(action, RecordedAction::RustModuleMeta { .. })
+      });
+      self.replay_cache_actions(idx, actions).await?;
+    }
+    Ok(())
+  }
+
+  /// Completes `replay_module_effects` when the scan tells which modules are left in the graph:
+  /// removes the files of the others, and does the actions that need the final graph.
+  pub async fn update_reached_module_effects(
+    &self,
+    is_reached: impl Fn(ModuleIdx) -> bool,
+  ) -> anyhow::Result<()> {
+    let Some(module_effects) = &self.module_effects else {
+      return Ok(());
+    };
+    let (left, returned) = module_effects.update_reached(is_reached);
+    let removed = left
+      .iter()
+      .flat_map(|(_, actions)| actions)
+      .filter_map(|action| self.reference_id_of(action))
+      .filter(|reference_id| !module_effects.is_build_start_file(reference_id))
+      .collect::<FxHashSet<_>>();
+    for reference_id in &removed {
+      self.file_emitter.remove_emitted(reference_id);
+    }
+    let returned = returned.into_iter().map(|(idx, _)| idx).collect::<FxHashSet<_>>();
+    for (idx, mut actions) in module_effects.reached_modules(&FxHashSet::default()) {
+      if returned.contains(&idx) {
+        actions.retain(|action| !is_log(action));
+      } else {
+        actions.retain(|action| match self.reference_id_of(action) {
+          // Another module can emit the same file as a module that left.
+          Some(reference_id) => removed.contains(&reference_id),
+          None => matches!(action, RecordedAction::RustModuleMeta { .. }),
+        });
+      }
+      self.replay_cache_actions(idx, actions).await?;
+    }
+    self.replay_module_logs().await
+  }
+
+  /// Sends the logs of the modules that a partial scan did not scan. Does nothing the second time.
+  pub async fn replay_module_logs(&self) -> anyhow::Result<()> {
+    if let Some(module_effects) = &self.module_effects {
+      for (idx, actions) in module_effects.take_unsent_logs() {
+        self.replay_cache_actions(idx, actions).await?;
+      }
+    }
+    Ok(())
+  }
+
+  /// The reference id of the file that the action emits.
+  fn reference_id_of(&self, action: &RecordedAction) -> Option<ArcStr> {
+    match action {
+      RecordedAction::EmitFile { file, .. } => Some(self.file_emitter.reference_id_of_asset(file)),
+      RecordedAction::EmitPrebuiltChunk(chunk) => {
+        Some(self.file_emitter.assign_reference_id(&chunk.file_name))
+      }
+      _ => None,
+    }
   }
 
   pub fn add_transform_dependency(&self, module_idx: ModuleIdx, dependency: WatchPath) {

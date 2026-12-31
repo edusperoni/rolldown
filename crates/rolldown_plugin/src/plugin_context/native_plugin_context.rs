@@ -24,6 +24,7 @@ use crate::{
   types::{
     hook_resolve_id_skipped::HookResolveIdSkipped,
     module_cache_recorder::{RecordedAction, SharedModuleCacheRecorder},
+    module_effects::SharedModuleEffects,
     module_meta_store::SharedModuleMetaStore,
     plugin_context_resolve_options::PluginContextResolveOptions,
     watch_files::WatchFiles,
@@ -59,6 +60,8 @@ pub struct NativePluginContextImpl {
   /// Set on the contexts that the plugin driver forks for the hook calls of a module task
   /// while the persistent cache records that task.
   pub(crate) cache_recorder: Option<SharedModuleCacheRecorder>,
+  /// Set in a watch build that can be followed by a partial scan.
+  pub(crate) module_effects: Option<SharedModuleEffects>,
   pub(crate) module_meta: SharedModuleMetaStore,
   /// The number of this build in `module_meta`.
   pub(crate) module_meta_build: u64,
@@ -192,8 +195,21 @@ impl NativePluginContextImpl {
   }
 
   pub fn mark_not_cacheable(&self, reason: impl FnOnce() -> String) {
-    if let Some(recorder) = &self.cache_recorder {
+    if let Some(module_effects) = &self.module_effects {
+      module_effects.require_full_scan(reason);
+    } else if let Some(recorder) = &self.cache_recorder {
       recorder.mark_not_cacheable(reason);
+    }
+  }
+
+  /// A file that no running module task emitted has no record that a partial scan could use.
+  fn require_full_scan_without_module(&self) {
+    if let Some(module_effects) = &self.module_effects
+      && self.cache_recorder.as_ref().is_none_or(|recorder| recorder.is_task_done())
+    {
+      module_effects.require_full_scan(|| {
+        format!("plugin `{}` emitted a file outside the hooks of a module", self.plugin_name)
+      });
     }
   }
 
@@ -270,6 +286,7 @@ impl NativePluginContextImpl {
   }
 
   pub fn emit_prebuilt_chunk(&self, chunk: rolldown_common::EmittedPrebuiltChunk) -> ArcStr {
+    self.require_full_scan_without_module();
     self.record(|| RecordedAction::EmitPrebuiltChunk(chunk.clone()));
     self.file_emitter.emit_prebuilt_chunk(chunk)
   }
@@ -283,6 +300,7 @@ impl NativePluginContextImpl {
     let copy = self.copy_for_record(|| {
       (file.clone(), fn_asset_filename.clone(), fn_sanitized_file_name.clone())
     });
+    self.require_full_scan_without_module();
     self.watch_original_file(&file);
     let reference_id = self.emit_file_inner(file, fn_asset_filename, fn_sanitized_file_name)?;
     if let Some((file, fn_asset_filename, fn_sanitized_file_name)) = copy {

@@ -294,6 +294,9 @@ export interface PluginContext extends MinimalPluginContext {
    *
    * It does nothing when the cache is off, and in a hook call that the cache does not record.
    *
+   * With {@linkcode InputOptions.experimental | experimental.incrementalBuild} and without the
+   * cache, it makes the next build of `watch()` scan every module.
+   *
    * This is an internal and experimental API for the persistent cache. The hook keeps the cache
    * on, and the call tells Rolldown not to save a result for the module of this call. The API
    * can change or be removed when the design of the cache changes.
@@ -390,7 +393,7 @@ export class PluginContextImpl extends MinimalPluginContextImpl {
   ) {
     let onLog = args.onLog;
     let shared = args.contextSharedParts;
-    if (args.pluginContextData.persistentCache) {
+    if (args.pluginContextData.recordsHookCalls) {
       // Logs are recorded through the context of this hook call.
       onLog = recordLogs(onLog, context!);
       shared = createPluginContextSharedParts(

@@ -157,7 +157,7 @@ impl<H: WatcherEventHandler> WatchCoordinator<H> {
       }
 
       let task = &mut self.tasks[task_index];
-      match task.build(task_index).await {
+      match task.build(task_index, &FxIndexMap::default()).await {
         Ok(BuildOutcome::Success(data)) => {
           if !self.dispatch_event(WatchEvent::BundleEnd(data)).await {
             return false;
@@ -231,7 +231,7 @@ impl<H: WatcherEventHandler> WatchCoordinator<H> {
 
       let task = &mut self.tasks[task_index];
       task.built_changes = Arc::clone(&built_changes);
-      match task.build(task_index).await {
+      match task.build(task_index, &changes).await {
         Ok(BuildOutcome::Success(data)) => {
           if !self.dispatch_event(WatchEvent::BundleEnd(data)).await {
             return false;

@@ -5,6 +5,8 @@ mod impl_bundler_hmr;
 mod impl_bundler_incremental_build;
 #[cfg(feature = "testing")]
 mod impl_bundler_testing;
+#[cfg(feature = "experimental")]
+mod impl_bundler_watch;
 
 pub use self::bundler::Bundler;
 pub use self::bundler::HmrMergedModule;

@@ -316,6 +316,33 @@ and does not await it, so a close can end during the next build. As in Rollup, t
 wait for it. The watch task clears the previous driver when the next build starts
 (`BundleHandle::clear_for_next_build`), and a close that ends after that does not clear it again.
 
+### Partial Scans
+
+With `experimental.incrementalBuild`, a rebuild scans only the modules that the changed files affect, takes the other modules from `ScanStageCache`, and then links and generates everything. `Bundler::prepare_watch_rebuild` picks the scan. The affected modules are the modules of the changed files, also with a query, and the modules in `transform_dependencies` of the changed files. Modules that are not files, such as `\0virtual:x`, are scanned in every build: their code comes from the state of a plugin. The persistent cache saves no result for them either.
+
+A rebuild scans every module when a partial scan could give another result:
+
+- The last build failed, or it is the first one.
+- A file was created or deleted, which can change what any import resolves to.
+- The file of a module that left the graph changed. A build from scratch does not load it.
+- A `package.json` or a `tsconfig*.json` changed.
+- A changed file belongs to no module, such as a file that `buildStart` watches.
+- A plugin emitted a chunk. The loader turns it into an entry during the scan.
+- A hook of a module did something that has no record (`ModuleEffects::require_full_scan`): it called `this.load` or `this.markNotCacheable`, used `moduleSideEffects` of a module info, or emitted a file through a context that does not belong to the module, for example in `moduleParsed`.
+
+The persistent cache and the dev engine do not use this: the cache already reuses the unchanged modules of a full scan, and the dev engine has its own partial scans.
+
+**Emitted files.** Every watch build starts with an empty `FileEmitter`, so that no file of an earlier build stays. `ModuleEffects` keeps what the hooks of each module emitted, in the recorders that the persistent cache uses too. A partial scan replays them in two steps:
+
+1. After `buildStart`, it emits the files of the modules that it does not scan. A hook of a changed module can already ask for their names, and they keep their names.
+2. Before `buildEnd`, it removes the files of the modules that no entry reaches any more, and emits the files of modules that are reached again. The record of an unreached module stays, because its hooks do not run again when an import brings it back.
+
+**Logs.** A rebuild reports the warnings of the whole graph, so `ModuleEffects` also keeps the logs of the hooks and the warnings of the module loader for each module. They are sent again after the scan, also when it fails, for the reached modules that it did not scan. A plugin log that is not the same after a JSON round trip makes the next build scan every module.
+
+**Watch files.** The watch files of the last build are added to the next one. So `bundle.watchFiles` can hold files of modules that left the graph, until a build scans every module.
+
+**What it cannot see.** A hook whose result depends on something that Rolldown does not know, such as the state of the plugin or the code of another module, does not run again for a module that is a file when only that changes. The plugin has to call `this.addWatchFile` or `this.markNotCacheable`.
+
 ### Error Recovery
 
 Build errors do **not** stop the watcher. On error, `event('ERROR')` is emitted with the error details and a `result` handle. The watcher continues watching — when the user fixes the error and saves, a rebuild triggers.
@@ -651,12 +678,12 @@ Tracks progress from old watcher → new `rolldown_watcher`. Items link to [#648
 ### Missing Features
 
 - [x] Resolver cache invalidation between rebuilds ([#6482](https://github.com/rolldown/rolldown/issues/6482)) — `clear_resolver_cache()` called at start of each rebuild
+- [x] Incremental builds — with `experimental.incrementalBuild`, a rebuild scans only the changed modules (see [Partial Scans](#partial-scans))
 - [ ] File unwatching — `update_watch_files()` only adds, never removes. Watch set grows monotonically
 
 ### Future
 
 - [ ] Non-blocking builds — spawn builds instead of inline `await` (see Unresolved Questions)
-- [ ] Incremental builds — `WatchTask::build()` currently does full rebuild via `bundler.write()`
 - [ ] Parallel task builds within a single coordinator
 - [ ] Bulk-change threshold optimization — For bulk changes (e.g. `git checkout` producing 1000+ file events), we could skip per-file `on_change`/`watchChange` hooks and just do a full rebuild. Rollup doesn't do this — it always calls per-file hooks regardless of volume. This is a potential future optimization if per-file hook overhead becomes a performance issue.
 

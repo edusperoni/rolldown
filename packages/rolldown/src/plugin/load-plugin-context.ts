@@ -8,7 +8,7 @@ export class LoadPluginContextImpl extends PluginContextImpl {
     private inner: BindingLoadPluginContext,
     moduleId: string,
   ) {
-    super(args, args.pluginContextData.persistentCache ? inner.inner() : undefined, moduleId);
+    super(args, args.pluginContextData.recordsHookCalls ? inner.inner() : undefined, moduleId);
   }
 
   /** Created when a method first needs it, as most hook calls never do. */

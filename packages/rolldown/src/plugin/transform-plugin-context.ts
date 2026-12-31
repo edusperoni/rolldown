@@ -59,7 +59,7 @@ export class TransformPluginContextImpl extends PluginContextImpl {
     private moduleId: string,
     private moduleSource: string,
   ) {
-    super(args, args.pluginContextData.persistentCache ? inner.inner() : undefined, moduleId);
+    super(args, args.pluginContextData.recordsHookCalls ? inner.inner() : undefined, moduleId);
     this.debug = withModule(this.debug, moduleSource, moduleId);
     this.warn = withModule(this.warn, moduleSource, moduleId);
     this.info = withModule(this.info, moduleSource, moduleId);

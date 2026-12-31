@@ -114,6 +114,19 @@ impl BundleHandle {
     result
   }
 
+  /// Like [`Self::clear_for_next_build`], before a partial scan. The infos and the watch files of
+  /// the modules that are not scanned stay, and their files are emitted again from `ModuleEffects`.
+  pub fn clear_for_next_partial_build(&self) {
+    self.keep_for_next_partial_build();
+    self.plugin_driver.file_emitter.clear();
+  }
+
+  /// Keep the state that a partial scan needs, also when this build is closed before the next one
+  /// starts.
+  pub fn keep_for_next_partial_build(&self) {
+    *self.superseded.lock().unwrap_or_else(PoisonError::into_inner) = true;
+  }
+
   /// Clear the driver before the next build of the bundler starts. The driver shares the file
   /// emitter and the module infos with the next build, so a close of this build that ends later,
   /// such as one that Vite starts in `BUNDLE_END` and does not await, must not clear them again.

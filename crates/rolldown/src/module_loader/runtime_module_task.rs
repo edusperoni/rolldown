@@ -164,6 +164,7 @@ impl<Fs: FileSystem + Clone + 'static> RuntimeModuleTask<Fs> {
       source.clone(),
       &mut vec![],
       DependencyCache::Off,
+      None,
     )
     .await?;
 

@@ -12,6 +12,7 @@ use rolldown_utils::dashmap::{FxDashMap, FxDashSet};
 use rolldown_utils::make_unique_name::{make_unique_name, release_unique_name};
 use rolldown_utils::stabilize_id::stabilize_id;
 use rolldown_utils::xxhash::{xxhash_base64_url, xxhash_with_base};
+use rustc_hash::FxHashSet;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::Arc;
@@ -300,6 +301,40 @@ impl FileEmitter {
       return Ok(prebuilt_chunk.file_name.clone());
     }
     Err(anyhow::anyhow!("Unable to get file name for unknown file: {reference_id}"))
+  }
+
+  /// The reference id that `emit_file` gives the asset outside dev mode.
+  pub fn reference_id_of_asset(&self, file: &EmittedAsset) -> ArcStr {
+    match &file.file_name {
+      Some(file_name) => self.assign_reference_id(file_name),
+      None => self.assign_reference_id(&xxhash_with_base(
+        file.source.as_bytes(),
+        self.options.hash_characters.base(),
+      )),
+    }
+  }
+
+  /// Takes back an emit of this build, also when more than one emit gave the file. Must be called
+  /// before the files are added to a bundle. Not for dev mode, where the dedup key differs.
+  pub fn remove_emitted(&self, reference_id: &str) {
+    if let Some((_, file)) = self.files.remove(reference_id) {
+      release_unique_name(&file.filename, &self.names);
+      self.dedup_key_to_reference_id.remove(
+        xxhash_with_base(file.source.as_bytes(), self.options.hash_characters.base()).as_str(),
+      );
+      self.release_filename(&file.filename);
+    }
+    self.prebuilt_chunks.remove(reference_id);
+  }
+
+  /// The reference ids of the assets and prebuilt chunks emitted so far.
+  pub fn reference_ids(&self) -> FxHashSet<ArcStr> {
+    let files = self.files.iter().map(|file| file.key().clone());
+    files.chain(self.prebuilt_chunks.iter().map(|chunk| chunk.key().clone())).collect()
+  }
+
+  pub fn has_emitted_chunks(&self) -> bool {
+    !self.chunks.is_empty()
   }
 
   pub fn assign_reference_id(&self, seed: &str) -> ArcStr {

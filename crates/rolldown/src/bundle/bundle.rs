@@ -250,7 +250,7 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
 
     self.warnings.append(&mut scan_stage_output.warnings);
 
-    if let Err(errors) = self.end_build_phase(&mut scan_stage_output).await {
+    if let Err(errors) = self.end_build_phase(&mut scan_stage_output, is_full_scan_mode).await {
       self.repair_cache_after_failed_build(
         is_full_scan_mode,
         fetched_resolved_ids,
@@ -271,10 +271,23 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
   async fn end_build_phase(
     &mut self,
     scan_stage_output: &mut NormalizedScanStageOutput,
+    is_full_scan_mode: bool,
   ) -> BuildResult<()> {
     Self::trace_action_module_graph_ready(scan_stage_output);
+    // Before `buildEnd`, so its hooks see the files of every module.
+    let mut result = Ok(());
+    if !is_full_scan_mode && self.plugin_driver.module_effects.is_some() {
+      let reached = self.cache.reached_from_entries(&self.cache.importers);
+      result = self
+        .plugin_driver
+        .update_reached_module_effects(|idx| {
+          idx.index() < self.cache.importers.len() && reached.has_bit(idx)
+        })
+        .await
+        .map_err(BatchedBuildDiagnostic::from);
+    }
     // Drain before `buildEnd` so the hook receives an error thrown by `onLog` during the scan.
-    if let Err(errors) = self.merge_log_hook_errors(Ok(())).await {
+    if let Err(errors) = self.merge_log_hook_errors(result).await {
       return Err(self.handle_build_error(errors).await);
     }
 
@@ -294,6 +307,8 @@ impl<Fs: FileSystem + Clone + 'static> Bundle<Fs> {
     &mut self,
     mut errors: BatchedBuildDiagnostic,
   ) -> BatchedBuildDiagnostic {
+    // The build error is the one to report, also when a handler throws.
+    let _ = self.plugin_driver.replay_module_logs().await;
     self.emit_warnings_of_failed_build().await;
     debug_assert!(errors.iter().all(|e| e.severity() == Severity::Error));
     if let Err(error) = self
